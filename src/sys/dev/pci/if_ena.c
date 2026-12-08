@@ -3244,10 +3244,15 @@ ena_up(struct ena_softc *sc)
 		goto free_rxr;
 	}
 
-	if (ena_rxr_init(sc, rxr) != 0)
-		goto free_txr;
+	/*
+	 * TX before RX, as in the Linux driver: on c9g an RX queue that
+	 * is created again ahead of its TX queue drops each frame until
+	 * the next device reset.
+	 */
 	if (ena_txr_init(sc, txr) != 0)
-		goto deinit_rxr;
+		goto free_txr;
+	if (ena_rxr_init(sc, rxr) != 0)
+		goto deinit_txr;
 
 	sc->sc_rxr = rxr;
 	sc->sc_txr = txr;
@@ -3266,8 +3271,8 @@ ena_up(struct ena_softc *sc)
 	rw_exit_write(&sc->sc_cfg_lock);
 	return (ENETRESET);
 
-deinit_rxr:
-	ena_rxr_deinit(sc, rxr);
+deinit_txr:
+	ena_txr_deinit(sc, txr);
 free_txr:
 	ena_txr_free(sc, txr);
 free_rxr:
