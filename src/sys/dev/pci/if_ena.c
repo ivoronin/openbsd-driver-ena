@@ -361,6 +361,8 @@ struct ena_softc {
 	pci_chipset_tag_t	 sc_pc;
 	pcitag_t		 sc_tag;
 	bus_dma_tag_t		 sc_dmat;
+	int			 sc_dma64;	/* BUS_DMA_64BIT or 0 */
+	unsigned int		 sc_dma_width;	/* device DMA address bits */
 	bus_space_tag_t		 sc_memt;
 	bus_space_handle_t	 sc_memh;
 	bus_size_t		 sc_mems;
@@ -745,12 +747,16 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 
 	ver = ena_rd(sc, ENA_VERSION);
 	caps = ena_rd(sc, ENA_CAPS);
-	if (ENA_CAPS_RESET_TIMEOUT(caps) == 0) {
+	sc->sc_dma_width = ENA_CAPS_DMA_ADDR_WIDTH(caps);
+	if (ENA_CAPS_RESET_TIMEOUT(caps) == 0 || sc->sc_dma_width < 32 ||
+	    sc->sc_dma_width > 48) {
 		printf(": bogus caps %08x\n", caps);
 		goto unmap;
 	}
 	sc->sc_aq_timeout_us = ENA_CAPS_AQ_TIMEOUT(caps) ?
 	    ENA_CAPS_AQ_TIMEOUT(caps) * 100000 : ENA_AQ_TIMEOUT_US;
+	/* The mbuf maps have no width check: narrower devices stay low. */
+	sc->sc_dma64 = sc->sc_dma_width == 48 ? BUS_DMA_64BIT : 0;
 
 	if (ena_aq_alloc(sc) != 0) {
 		printf(": unable to allocate admin queue\n");
@@ -815,11 +821,12 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	ifp->if_softc = sc;
 	strlcpy(ifp->if_xname, DEVNAME(sc), IFNAMSIZ);
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
-	/*
-	 * When porting to 8.0, OR in IFXF_MBUF_64BIT here: the device
-	 * handles 64-bit DMA addresses, but the 7.9 tree lacks the flag.
-	 */
 	ifp->if_xflags = IFXF_MPSAFE;
+#ifdef IFXF_MBUF_64BIT
+	/* 8.0 and later: the RX and TX maps take 64-bit DMA addresses. */
+	if (sc->sc_dma64)
+		ifp->if_xflags |= IFXF_MBUF_64BIT;
+#endif
 	ifp->if_ioctl = ena_ioctl;
 	ifp->if_qstart = ena_start;
 	/*
@@ -1022,12 +1029,12 @@ ena_dmamem_alloc(struct ena_softc *sc, struct ena_dmamem *edm,
 	edm->edm_size = size;
 
 	if (bus_dmamap_create(sc->sc_dmat, size, 1, size, 0,
-	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW | BUS_DMA_64BIT,
+	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW | sc->sc_dma64,
 	    &edm->edm_map) != 0)
 		return (1);
 	if (bus_dmamem_alloc(sc->sc_dmat, size, align, 0,
 	    &edm->edm_seg, 1, &nsegs,
-	    BUS_DMA_WAITOK | BUS_DMA_ZERO) != 0)
+	    BUS_DMA_WAITOK | BUS_DMA_ZERO | sc->sc_dma64) != 0)
 		goto destroy;
 	if (bus_dmamem_map(sc->sc_dmat, &edm->edm_seg, nsegs,
 	    size, &edm->edm_kva, BUS_DMA_WAITOK) != 0)
@@ -1035,6 +1042,10 @@ ena_dmamem_alloc(struct ena_softc *sc, struct ena_dmamem *edm,
 	if (bus_dmamap_load(sc->sc_dmat, edm->edm_map, edm->edm_kva,
 	    size, NULL, BUS_DMA_WAITOK) != 0)
 		goto unmap;
+	if ((uint64_t)(ENA_DMA_DVA(edm) + size - 1) >> sc->sc_dma_width) {
+		bus_dmamap_unload(sc->sc_dmat, edm->edm_map);
+		goto unmap;
+	}
 
 	return (0);
 unmap:
@@ -2307,7 +2318,7 @@ ena_rxr_alloc(struct ena_softc *sc)
 		slot = &rxr->rxr_slots[i];
 		if (bus_dmamap_create(sc->sc_dmat, sc->sc_rx_buf_len, 1,
 		    sc->sc_rx_buf_len, 0,
-		    BUS_DMA_WAITOK | BUS_DMA_64BIT, &slot->ers_map) != 0)
+		    BUS_DMA_WAITOK | sc->sc_dma64, &slot->ers_map) != 0)
 			goto free_maps;
 	}
 
@@ -2673,7 +2684,7 @@ ena_txr_alloc(struct ena_softc *sc)
 		slot = &txr->txr_slots[i];
 		if (bus_dmamap_create(sc->sc_dmat, MAXMCLBYTES,
 		    sc->sc_max_tx_segs, ENA_TXD_LEN_MASK, 0,
-		    BUS_DMA_WAITOK | BUS_DMA_64BIT, &slot->ets_map) != 0)
+		    BUS_DMA_WAITOK | sc->sc_dma64, &slot->ets_map) != 0)
 			goto free_maps;
 	}
 
